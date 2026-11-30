@@ -4,10 +4,14 @@ import sys
 
 from launchpadlib.launchpad import Launchpad
 
-#build_request = sys.argv[1]
+if len(sys.argv) != 3:
+    print("Usage: lp-list-snap-builds edge: ~canonical-kernel-snaps/canonical-kernel-snaps/+snap/resolute--linux-raspi--pi-kernel--edge--1+2v/+build-request/115462007")
+    sys.exit(1)
+
+build_request = sys.argv[2]
 #build_request="~canonical-hwe-imx/tillamook/+snap/focal--linux-uc20-ein--cascade-kernel--beta--1+2v/+build-request/90696444"
 #build_request="~canonical-kernel-snaps/+snap/jammy--linux-xilinx-zynqmp--xilinx-zynqmp-kernel--edge--1+2/+build-request/90671053"
-build_request="~canonical-kernel-snaps/+snap/jammy--linux-xilinx-zynqmp--xilinx-zynqmp-kernel--beta--1+2/+build-request/90776583"
+#build_request="~canonical-kernel-snaps/+snap/jammy--linux-xilinx-zynqmp--xilinx-zynqmp-kernel--beta--1+2/+build-request/90776583"
 
 lp = Launchpad.login_with("tools", "production", version="devel")
 
