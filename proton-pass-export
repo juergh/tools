@@ -1,0 +1,17 @@
+#!/bin/bash -eu
+
+encrypt=0
+
+if [ ${encrypt} -eq 1 ] ; then
+	encrypt_cmd=("gpg" "--symmetric" "--cipher-algo" "AES256" "--output" "ProtonPass_all_$(date +%F).pgp")
+else
+	encrypt_cmd=("cat")
+fi
+
+#for vault in $(pass-cli vault list --output json | jq -r '.vaults[].name') ; do
+#	pass-cli item list --vault-name "${vault}" --output json --show-secrets
+#done | jq -s '.' | "${encrypt_cmd[@]}"
+
+for vault in $(pass-cli vault list --output json | jq -r '.vaults[].name') ; do
+	pass-cli item list --vault-name "${vault}" --output json --show-secrets | jq --arg k "${vault}" '{($k): .}'
+done | jq -s 'add' | "${encrypt_cmd[@]}"
