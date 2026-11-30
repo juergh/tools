@@ -1,4 +1,6 @@
-#!/bin/bash -u
+#!/usr/bin/env python3
+#
+# Fetch Ubuntu kernel branches and tags into the current bare repo.
 #
 # To initialize the repo:
 #   $ mkdir linux-ubuntu.git
@@ -8,87 +10,217 @@
 #   $ git config fetch.negotiationAlgorithm skipping
 #   $ echo "/<path>/linux.git/objects" > objects/info/alternates
 #
+# Notes:
+#   - Git runs non-interactively (no terminal prompts) and with LC_ALL=C (so
+#     that its messages can be matched) so the script can run from cron.
+#   - A branch that doesn't exist on the remote is a warning, not a failure.
+#     Its tags are still fetched.
+#
 
-HERE=$(dirname "$(readlink -f "${0}")")
+import argparse
+import concurrent.futures
+import gzip
+import json
+import os
+import subprocess
+import sys
+import urllib.request
 
-function out()
-{
-	local rc=${?}
+KERNEL_SERIES_URL = "https://kernel.ubuntu.com/info/kernel-series.json.gz"
 
-	trap - EXIT INT TERM HUP
+# Kill a git fetch that runs longer than this (a hung connection)
+TIMEOUT = 30 * 60
 
-	if [ ${rc} -ne 0 ] ; then
-		echo "-- Script failed" >&2
-	fi
+GIT_FETCH = [
+    "git", "-c", "advice.fetchShowForcedUpdates=false",
+    "fetch", "--force", "--no-tags", "--no-write-fetch-head",
+    "--no-auto-maintenance", "--no-show-forced-updates",
+]
 
-	exit ${rc}
+GIT_ENV = {
+    **os.environ,
+    "GIT_TERMINAL_PROMPT": "0",
+    "LC_ALL": "C",
 }
 
-function ubuntu_kernel_info()
-{
-	"${HERE}"/ubuntu-kernel-info \
-		--field series.name,package.name,package.repo.url,package.repo.branch \
-		--pkg-type main \
-		"${@}"
-}
 
-function usage()
-{
-	cat <<EOF
-Usage: git-fetch-linux-ubuntu [-h]
+def load_kernel_series(path):
+    """
+    Load kernel-series data from a local file or download it
+    """
+    if path:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    else:
+        with urllib.request.urlopen(KERNEL_SERIES_URL, timeout=30) as resp:
+            data = resp.read()
 
-Fetch Ubuntu kernels.
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
 
-Optional arguments:
-  -h, --help  Show this help text and exit.
-EOF
-}
+    return json.loads(data)
 
-while [ ${#} -gt 0 ] ; do
-	case "${1}" in
-		-h|--help)
-			usage
-			exit
-			;;
-		*)
-			echo "Invalid argument: ${1}" >&2
-			exit 2
-			;;
-	esac
-	# shellcheck disable=SC2317
-	shift
-done
 
-if ! [ -e config ] ; then
-	echo "No such file: config" >&2
-	exit 1
-fi
+def get_packages(ks):
+    """
+    Return the main kernel packages of the devel, supported and
+    supported-esm kernels. Selection logic copied from ubuntu-kernel-info.
+    """
+    pkgs = []
+    for yymm, series_data in ks.items():
+        codename = series_data.get("codename")
+        if not codename:
+            continue
 
-trap out EXIT INT TERM HUP
+        series_devel = series_data.get("development", False)
+        series_supported = series_data.get("supported", False)
 
-while IFS=" " read -r _yymm series package url branch ; do
-	if [ "${package}" = "linux-unstable" ] || [ "${url/unstable/}" != "${url}" ] ; then
-		series=unstable
-	fi
+        for source_data in series_data.get("sources", {}).values():
+            supported = source_data.get("supported", True) if series_supported else False
+            if not (series_devel or supported):
+                continue
 
-	local_branch=${series}/${package}
-	tag_prefix=Ubuntu${package#linux}
+            for package, package_data in source_data.get("packages", {}).items():
+                if not package_data or "repo" not in package_data:
+                    continue
+                if package_data.get("type", "main") != "main":
+                    continue
+                # if package not in ("linux", "linux-unstable"):
+                #     continue
 
-	echo "-- Fetch branch from ${url} (${branch} -> ${local_branch})"
-	refs=("refs/heads/${branch}:refs/heads/${local_branch}")
-	git fetch --force --no-tags "${url}" "${refs[@]}"
+                repo = package_data["repo"]
+                url = repo[0]
+                series = codename
+                if package == "linux-unstable" or "unstable" in url:
+                    series = "unstable"
 
-	echo "-- Fetch tags from ${url}"
-	refs=()
-	for v in $(seq 1 9) ; do
-		refs+=("refs/tags/${tag_prefix}-${v}*:refs/tags/${tag_prefix}-${v}*")
-	done
-	git fetch --force --no-tags "${url}" "${refs[@]}"
+                pkgs.append({
+                    "yymm": yymm,
+                    "url": url,
+                    "branch": repo[1] if len(repo) > 1 else "master",
+                    "local": f"{series}/{package}",
+                    "prefix": "Ubuntu" + package.removeprefix("linux"),
+                })
 
-done < <(
-	"${HERE}"/ubuntu-kernel-info \
-		--pkg-type main \
-		--field series.yymm,series.name,package.name,package.repo.url,package.repo.branch \
-		supported-esm,supported,devel | \
-		sort -V
-)
+    # On a local branch name collision the newest series wins
+    by_local = {}
+    for pkg in sorted(pkgs, key=lambda p: p["yymm"]):
+        by_local[pkg["local"]] = pkg
+    return list(by_local.values())
+
+
+def git_fetch(url, refspecs):
+    """
+    Run git fetch and return (returncode, output)
+    """
+    try:
+        proc = subprocess.run([*GIT_FETCH, url, *refspecs],
+                              capture_output=True, text=True, errors="replace",
+                              stdin=subprocess.DEVNULL, env=GIT_ENV,
+                              timeout=TIMEOUT)
+        return proc.returncode, proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired:
+        return 1, f"error: fetch timed out after {TIMEOUT} seconds\n"
+    except OSError as err:
+        return 1, f"error: failed to run git: {err}\n"
+
+
+def fetch(pkg):
+    """
+    Fetch a package's branch and tags. Fall back from master-next to master.
+    If the branch doesn't exist, fetch the tags only. Return (status, log)
+    where status is "ok", "missing" or "failed".
+    """
+    tags = [f"+refs/tags/{pkg['prefix']}-{n}*:refs/tags/{pkg['prefix']}-{n}*"
+            for n in range(1, 10)]
+    branches = [pkg["branch"]]
+    if pkg["branch"] == "master-next":
+        branches.append("master")
+
+    log = ""
+    for branch in branches:
+        log += f"-- Fetch {branch} -> {pkg['local']} ({pkg['url']})\n"
+        refspec = f"+refs/heads/{branch}:refs/heads/{pkg['local']}"
+        rc, out = git_fetch(pkg["url"], [refspec, *tags])
+        log += out
+        if rc == 0:
+            return "ok", log
+        if "couldn't find remote ref" not in out:
+            return "failed", log
+
+    # The branch doesn't exist; fetch the tags on their own
+    log += f"-- Fetch tags {pkg['prefix']}-* ({pkg['url']})\n"
+    rc, out = git_fetch(pkg["url"], tags)
+    log += out
+    return ("missing" if rc == 0 else "failed"), log
+
+
+def main():
+    """
+    Main entry point
+    """
+    parser = argparse.ArgumentParser(description="Fetch Ubuntu kernels.")
+    parser.add_argument(
+        "-j", "--jobs", type=int, default=8,
+        help="Number of parallel git fetches. Default is 8.",
+    )
+    parser.add_argument(
+        "-k", "--kernel-series",
+        help="Local kernel-series.json(.gz) to use. "
+        "If not provided, the file is downloaded from kernel.ubuntu.com.",
+    )
+    parser.add_argument(
+        "-n", "--dry-run", action="store_true",
+        help="Show what would be fetched.",
+    )
+    args = parser.parse_args()
+
+    if not args.dry_run and not os.path.exists("config"):
+        print("No such file: config", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        pkgs = get_packages(load_kernel_series(args.kernel_series))
+    except Exception as err:  # pylint: disable=broad-except
+        print(f"Failed to load kernel-series: {err}", file=sys.stderr)
+        sys.exit(1)
+
+    if args.dry_run:
+        for pkg in pkgs:
+            print(f"-- Fetch {pkg['branch']} -> {pkg['local']} ({pkg['url']})")
+            print(f"   tags {pkg['prefix']}-*")
+        return
+
+    missing = []
+    failed = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        futures = {pool.submit(fetch, pkg): pkg for pkg in pkgs}
+        try:
+            for future in concurrent.futures.as_completed(futures):
+                pkg = futures[future]
+                status, log = future.result()
+                print(log, end="", flush=True)
+                if status == "missing":
+                    missing.append(pkg)
+                elif status == "failed":
+                    failed.append(pkg)
+        except KeyboardInterrupt:
+            print("\n-- Interrupted", file=sys.stderr)
+            sys.exit(130)
+
+    if missing:
+        print("-- Warning: missing branches", file=sys.stderr)
+        for pkg in missing:
+            print(f"--   {pkg['branch']} -> {pkg['local']} ({pkg['url']})",
+                  file=sys.stderr)
+
+    if failed:
+        print("-- Script failed", file=sys.stderr)
+        for pkg in failed:
+            print(f"--   {pkg['branch']} -> {pkg['local']} ({pkg['url']})",
+                  file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
