@@ -6,7 +6,7 @@
 #
 
 if [ "$(id -u)" -eq 0 ] ; then
-    exec sudo -u juergh "$0"
+	exec sudo -u juergh "$0"
 fi
 
 for sock in /run/user/"$(id -u)"/{gcr,keyring}/ssh ; do
@@ -24,9 +24,13 @@ while IFS= read -r repo ; do
 			echo "-- $(date)"
 			echo "-- Update repo $(pwd)"
 
-			git fetch
-			remote_branch=$(git rev-parse --abbrev-ref '@{u}')
-			git reset --hard "${remote_branch}"
+			if [ -d .git ] ; then
+				git fetch
+				remote_branch=$(git rev-parse --abbrev-ref '@{u}')
+				git reset --hard "${remote_branch}"
+			else
+				git fetch --all --tags
+			fi
 
 			echo "-- Done"
 			echo
