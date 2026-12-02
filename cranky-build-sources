@@ -39,6 +39,21 @@ function set_pkg_build_opts()
 	esac
 }
 
+function link_orig()
+{
+	(
+		cd "${1}"
+
+		package=$(dpkg-parsechangelog -l "${2}"/changelog -S Source)
+		version=$(dpkg-parsechangelog -l "${2}"/changelog -S Version)
+
+		orig=../"${package}"_"${version%%-*}".orig.tar.gz
+		if ! [ -e "${orig}" ] ; then
+			ln -s ../orig-tarballs/linux_"${version%%-*}".orig.tar.gz "${orig}"
+		fi
+	)
+}
+
 function usage()
 {
 	cat <<EOF
@@ -141,6 +156,8 @@ while IFS= read -r path ; do
 	if [ -e "${path}"/debian/debian.env ] ; then
 		# shellcheck disable=SC1091
 		. "${path}"/debian/debian.env
+		# Create link to the orig tarball
+		link_orig "${path}" "${DEBIAN}"
 	fi
 	changelog=${path}/${DEBIAN}/changelog
 
