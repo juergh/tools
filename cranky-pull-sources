@@ -31,13 +31,14 @@ function move_and_link_orig() {
 function usage()
 {
 	cat <<EOF
-Usage: cranky-pull-sources [-h] ABI
+Usage: cranky-pull-sources [-h] ABI|-1
 
 Download kernel source packages.
 
 Positional arguments:
   ABI         Get the package version from the changelogs using
               the newest changelog entry with abi number ABI.
+              If -1, use the previous ABI.
 
 Optional arguments:
   -h, --help  Show this help text and exit.
@@ -75,21 +76,22 @@ trap out EXIT INT TERM HUP
 
 # Walk through the package set
 use_series=0
-while read -r path ; do
+while read -r type path ; do
 	(
 		cd "${path}"
 
+		changelog=debian/changelog
 		if [ -e debian/debian.env ] ; then
 			# shellcheck disable=SC1091
 			. debian/debian.env
 			changelog=${DEBIAN}/changelog
-			main=1
-		else
-			changelog=debian/changelog
-			main=0
 		fi
 
-		m=$(grep '^linux' "${changelog}" | grep -m1 -F -e " (${abi}" -e " (${abi//-/.}" || true)
+		if [ "${abi}" = "-1" ] ; then
+			m=$(grep '^linux' "${changelog}" | awk 'NR==2 { print; exit }')
+		else
+			m=$(grep '^linux' "${changelog}" | grep -m1 -F -e " (${abi}" -e " (${abi//-/.}" || true)
+		fi
 		if [ -z "${m}" ] ; then
 			echo "EE: No package version found with ABI: ${abi}" >&2
 			exit 1
@@ -103,22 +105,22 @@ while read -r path ; do
 		# Download the source package into the parent directory
 		cd ..
 
-		if [ ${main} -eq 1 ] ; then
+		if [ "${type}" = "main" ] ; then
 			move_and_link_orig "${orig}"
 		fi
 
 		if [ "${use_series}" -eq 0 ] ; then
-			if ! "${CRANKY}" pull-source "${package}" "${version}" ; then
+			if ! "${CRANKY}" pull-source --no-verify "${package}" "${version}" ; then
 				use_series=1
 			fi
 		fi
 
 		if [ "${use_series}" -eq 1 ] ; then
-			"${CRANKY}" pull-source "${package}" "${version}" "${series}"
+			"${CRANKY}" pull-source --no-verify "${package}" "${version}" "${series}"
 		fi
 
-		if [ ${main} -eq 1 ] ; then
+		if [ "${type}" = "main" ] ; then
 			move_and_link_orig "${orig}"
 		fi
 	)
-done < <("${CRANKY}" shell-helper source-packages-path)
+done < <("${CRANKY}" shell-helper source-packages-path -t .)
