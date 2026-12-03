@@ -60,6 +60,11 @@ function check_cycle()
 	# shellcheck disable=SC1091
 	. "${DEBIAN}"/etc/update.conf
 
+	if ! [ -d "${DEBIAN_MASTER}" ] ; then
+		# Tree-less kernels don't have this (e.g. linux-uc20-efi)
+		return
+	fi
+
 	master=$(awk '{ print $2 }' "${DEBIAN_MASTER}"/tracking-bug)
 	deriv=$(awk '{ print $2 }' "${DEBIAN}"/tracking-bug)
 
