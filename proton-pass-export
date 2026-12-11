@@ -1,6 +1,37 @@
 #!/bin/bash -eu
 
+function usage()
+{
+	cat <<EOF
+Usage: proton-pass-export [-h [--encrypt]
+
+Export Proton Pass vaults.
+
+Optional arguments:
+  -h, --help  Show this help text and exit.
+  --encrypt   Encrypt the data and write it to ProtonPass_all_<.pgp.
+              If not provided, writes plain data to stdout.
+EOF
+}
+
 encrypt=0
+
+while [ $# -gt 0 ] ; do
+	case "${1}" in
+		-h|--help)
+			usage
+			exit
+			;;
+		--encrypt)
+			encrypt=1
+			;;
+		*)
+			echo "EE: Invalid argument: ${1}" >&2
+			exit 2
+			;;
+	esac
+	shift
+done
 
 if [ ${encrypt} -eq 1 ] ; then
 	encrypt_cmd=("gpg" "--symmetric" "--cipher-algo" "AES256" "--output" "ProtonPass_all_$(date +%F).pgp")
