@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+#
+# Create a Proton Pass login item using pass-cli
+#
+
+import argparse
+import getpass
+import json
+import os
+import subprocess
+import sys
+
+SECRET_KEYS = ("password", "totp_uri")
+MASK = "********"
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, f"EE: {message}\n")
+
+
+def extra_field(spec):
+    """Parse TITLE=VALUE. The title ends at the first '=', so the value may contain '='."""
+    title, sep, value = spec.partition("=")
+    if not sep:
+        raise argparse.ArgumentTypeError(f"Invalid extra field (expected TITLE=VALUE): {spec}")
+    if not title:
+        raise argparse.ArgumentTypeError(f"Missing extra field title: {spec}")
+    # Looser than deb822, but the title still always ends at the first ': ' (or a ':' at the end of the
+    # line), so the fields can be parsed back unambiguously
+    if len(title.splitlines()) != 1:
+        raise argparse.ArgumentTypeError(f"Invalid extra field title (must not contain line breaks): {title!r}")
+    if title[0].isspace():
+        raise argparse.ArgumentTypeError(f"Invalid extra field title (must not start with whitespace): {title!r}")
+    if ": " in title or title.endswith(":"):
+        raise argparse.ArgumentTypeError(
+            f"Invalid extra field title (must not contain ': ' or end with ':'): {title!r}"
+        )
+    return title, value
+
+
+def format_extra_field(title, value):
+    """Format an extra field as a deb822-style (debian/control) field. Multi-line values start on the next
+    line, with every line indented by a space and empty lines written as ' .'."""
+    lines = value.splitlines()
+    if len(lines) <= 1:
+        return f"{title}: {''.join(lines)}".rstrip(" ")
+    return "\n".join([f"{title}:"] + [f" {line}" if line.strip() else " ." for line in lines])
+
+
+def build_note(note, extra_fields):
+    """Append the extra fields to the note, separated by an empty line."""
+    parts = [note] if note else []
+    if extra_fields:
+        parts.append("\n".join(format_extra_field(title, value) for title, value in extra_fields))
+    return "\n\n".join(parts) or None
+
+
+def get_password(arg):
+    """Avoid passing the password on the command line: '--password -' reads it from stdin, otherwise fall
+    back to $PROTON_PASS_PASSWORD or prompt for it."""
+    if arg == "-":
+        return sys.stdin.readline().rstrip("\n")
+    if arg is not None:
+        return arg
+    if "PROTON_PASS_PASSWORD" in os.environ:
+        return os.environ["PROTON_PASS_PASSWORD"]
+    if sys.stdin.isatty():
+        return getpass.getpass("Password: ")
+    return None
+
+
+def mask(template):
+    """Return a copy of the template with secret values masked."""
+    masked = dict(template)
+    for key in SECRET_KEYS:
+        if masked[key]:
+            masked[key] = MASK
+    return masked
+
+
+def run_pass_cli(args, **kwargs):
+    try:
+        return subprocess.run(["pass-cli"] + args, text=True, check=False, **kwargs)
+    except FileNotFoundError:
+        print("EE: pass-cli not found", file=sys.stderr)
+        sys.exit(127)
+
+
+def view_item(item_id, vault_name):
+    """Read an item back from Proton Pass and convert it into the template format."""
+    cmd = ["item", "view", "--item-id", item_id, "--output", "json"]
+    if vault_name:
+        cmd += ["--vault-name", vault_name]
+    result = run_pass_cli(cmd, stdout=subprocess.PIPE)
+    if result.returncode:
+        raise ValueError(f"pass-cli item view failed with exit code {result.returncode}")
+
+    try:
+        content = json.loads(result.stdout)["item"]["content"]
+        login = content["content"]["Login"]
+        return {
+            "title": content["title"],
+            "username": login["username"] or None,
+            "email": login["email"] or None,
+            "password": login["password"] or None,
+            "totp_uri": login["totp_uri"] or None,
+            "urls": login["urls"],
+            "note": content["note"] or None,
+        }
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        raise ValueError(f"Unexpected pass-cli item view output ({type(e).__name__}: {e})") from e
+
+
+def compare(expected, stored):
+    """Return a list of differences between the input template and the stored item."""
+    diffs = []
+    for key in expected:
+        if expected[key] != stored[key]:
+            if key in SECRET_KEYS:
+                diffs.append(f"{key}: stored value differs from input")
+            else:
+                diffs.append(f"{key}: expected {json.dumps(expected[key])}, got {json.dumps(stored[key])}")
+    return diffs
+
+
+def verify(template, item_id, vault_name):
+    try:
+        stored = view_item(item_id, vault_name)
+    except ValueError as e:
+        print(f"EE: {e}", file=sys.stderr)
+        print(f"EE: Item {item_id} was created but could not be verified", file=sys.stderr)
+        return 1
+
+    diffs = compare(template, stored)
+    if diffs:
+        for diff in diffs:
+            print(f"EE: {diff}", file=sys.stderr)
+        print(f"EE: Item {item_id} was created but does not match the input", file=sys.stderr)
+        return 1
+
+    print("II: Verified", file=sys.stderr)
+    return 0
+
+
+def main():
+    parser = ArgumentParser(description="Create a Proton Pass login item using pass-cli.", allow_abbrev=False)
+    parser.add_argument(
+        "--vault-name", help="Name of the vault to create the item in. Defaults to pass-cli's default vault."
+    )
+    parser.add_argument("--title", required=True, help="Title of the login item.")
+    parser.add_argument("--username", help="Username for the login.")
+    parser.add_argument("--email", help="Email for the login.")
+    parser.add_argument(
+        "--password",
+        help="Password for the login. Use '-' to read it from stdin (unlike pass-cli). If not provided, "
+        + "$PROTON_PASS_PASSWORD is used, or the password is prompted for if stdin is a terminal.",
+    )
+    parser.add_argument("--totp-uri", help="TOTP URI (otpauth://totp/...) or base32 secret for the login.")
+    parser.add_argument("--url", action="append", default=[], help="Associated URL. Can be provided multiple times.")
+    parser.add_argument(
+        "--extra-field",
+        metavar="TITLE=VALUE",
+        type=extra_field,
+        action="append",
+        default=[],
+        help="Extra field, appended to the note as a deb822-style (debian/control) field 'TITLE: VALUE'. TITLE "
+        + "must be unique (case-insensitive), must not start with whitespace, contain line breaks or ': ', or "
+        + "end with ':'. Can be provided multiple times.",
+    )
+    parser.add_argument("--note", help="Note for the login. Extra fields are appended after an empty line.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Print the template (with secrets masked) instead of creating the item.",
+    )
+    mode.add_argument(
+        "--verify",
+        action="store_true",
+        help="Read the created item back from Proton Pass and verify it against the input.",
+    )
+    args = parser.parse_args()
+
+    if not args.title:
+        parser.error("Missing required argument: --title")
+
+    seen = set()
+    for title, _ in args.extra_field:
+        if title.lower() in seen:
+            parser.error(f"Duplicate extra field title (titles are case-insensitive): {title}")
+        seen.add(title.lower())
+
+    template = {
+        "title": args.title,
+        "username": args.username or None,
+        "email": args.email or None,
+        "password": get_password(args.password) or None,
+        "totp_uri": args.totp_uri or None,
+        "urls": args.url,
+        "note": build_note(args.note, args.extra_field),
+    }
+
+    if args.dry_run:
+        print(json.dumps(mask(template), indent=2))
+        return 0
+
+    cmd = ["item", "create", "login"]
+    if args.vault_name:
+        cmd += ["--vault-name", args.vault_name]
+    cmd += ["--from-template", "-"]
+
+    if not args.verify:
+        return run_pass_cli(cmd, input=json.dumps(template)).returncode
+
+    result = run_pass_cli(cmd, input=json.dumps(template), stdout=subprocess.PIPE)
+    sys.stdout.write(result.stdout)
+    sys.stdout.flush()
+    if result.returncode:
+        return result.returncode
+
+    item_id = result.stdout.strip()
+    if not item_id or len(item_id.split()) != 1:
+        print(f"EE: Unexpected pass-cli item create output: {result.stdout!r}", file=sys.stderr)
+        return 1
+
+    return verify(template, item_id, args.vault_name)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
