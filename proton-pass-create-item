@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# Create a Proton Pass login item using pass-cli
+# Create a Proton Pass login or note item using pass-cli
 #
 
 import argparse
@@ -59,7 +59,7 @@ def build_note(note, extra_fields):
 
 def get_password(arg):
     """Avoid passing the password on the command line: '--password -' reads it from stdin, otherwise fall
-    back to $PROTON_PASS_PASSWORD or prompt for it."""
+    back to $PROTON_PASS_PASSWORD or prompt for it. Only called for logins with a username or email."""
     if arg == "-":
         return sys.stdin.readline().rstrip("\n")
     if arg is not None:
@@ -75,7 +75,7 @@ def mask(template):
     """Return a copy of the template with secret values masked."""
     masked = dict(template)
     for key in SECRET_KEYS:
-        if masked[key]:
+        if masked.get(key):
             masked[key] = MASK
     return masked
 
@@ -88,7 +88,7 @@ def run_pass_cli(args, **kwargs):
         sys.exit(127)
 
 
-def view_item(item_id, vault_name):
+def view_item(item_id, vault_name, item_type):
     """Read an item back from Proton Pass and convert it into the template format."""
     cmd = ["item", "view", "--item-id", item_id, "--output", "json"]
     if vault_name:
@@ -99,16 +99,23 @@ def view_item(item_id, vault_name):
 
     try:
         content = json.loads(result.stdout)["item"]["content"]
-        login = content["content"]["Login"]
-        return {
-            "title": content["title"],
-            "username": login["username"] or None,
-            "email": login["email"] or None,
-            "password": login["password"] or None,
-            "totp_uri": login["totp_uri"] or None,
-            "urls": login["urls"],
-            "note": content["note"] or None,
-        }
+        stored = {"title": content["title"], "note": content["note"] or None}
+        item_content = content["content"]
+        if item_type == "note":
+            if item_content != "Note" and not (isinstance(item_content, dict) and "Note" in item_content):
+                raise ValueError("Stored item is not a note")
+            return stored
+        login = item_content["Login"]
+        stored.update(
+            {
+                "username": login["username"] or None,
+                "email": login["email"] or None,
+                "password": login["password"] or None,
+                "totp_uri": login["totp_uri"] or None,
+                "urls": login["urls"],
+            }
+        )
+        return stored
     except (json.JSONDecodeError, KeyError, TypeError) as e:
         raise ValueError(f"Unexpected pass-cli item view output ({type(e).__name__}: {e})") from e
 
@@ -125,9 +132,9 @@ def compare(expected, stored):
     return diffs
 
 
-def verify(template, item_id, vault_name):
+def verify(template, item_id, vault_name, item_type):
     try:
-        stored = view_item(item_id, vault_name)
+        stored = view_item(item_id, vault_name, item_type)
     except ValueError as e:
         print(f"EE: {e}", file=sys.stderr)
         print(f"EE: Item {item_id} was created but could not be verified", file=sys.stderr)
@@ -145,17 +152,22 @@ def verify(template, item_id, vault_name):
 
 
 def main():
-    parser = ArgumentParser(description="Create a Proton Pass login item using pass-cli.", allow_abbrev=False)
+    parser = ArgumentParser(
+        description="Create a Proton Pass login item using pass-cli. If none of --username, --email, --password, "
+        + "--totp-uri and --url are provided, a note item is created instead.",
+        allow_abbrev=False,
+    )
     parser.add_argument(
         "--vault-name", help="Name of the vault to create the item in. Defaults to pass-cli's default vault."
     )
-    parser.add_argument("--title", required=True, help="Title of the login item.")
+    parser.add_argument("--title", required=True, help="Title of the item.")
     parser.add_argument("--username", help="Username for the login.")
     parser.add_argument("--email", help="Email for the login.")
     parser.add_argument(
         "--password",
-        help="Password for the login. Use '-' to read it from stdin (unlike pass-cli). If not provided, "
-        + "$PROTON_PASS_PASSWORD is used, or the password is prompted for if stdin is a terminal.",
+        help="Password for the login. Requires --username or --email. Use '-' to read it from stdin (unlike "
+        + "pass-cli). If not provided and --username or --email is, $PROTON_PASS_PASSWORD is used, or the "
+        + "password is prompted for if stdin is a terminal.",
     )
     parser.add_argument("--totp-uri", help="TOTP URI (otpauth://totp/...) or base32 secret for the login.")
     parser.add_argument("--url", action="append", default=[], help="Associated URL. Can be provided multiple times.")
@@ -169,7 +181,7 @@ def main():
         + "must be unique (case-insensitive), must not start with whitespace, contain line breaks or ': ', or "
         + "end with ':'. Can be provided multiple times.",
     )
-    parser.add_argument("--note", help="Note for the login. Extra fields are appended after an empty line.")
+    parser.add_argument("--note", help="Note for the item. Extra fields are appended after an empty line.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "-n",
@@ -193,21 +205,32 @@ def main():
             parser.error(f"Duplicate extra field title (titles are case-insensitive): {title}")
         seen.add(title.lower())
 
-    template = {
-        "title": args.title,
-        "username": args.username or None,
-        "email": args.email or None,
-        "password": get_password(args.password) or None,
-        "totp_uri": args.totp_uri or None,
-        "urls": args.url,
-        "note": build_note(args.note, args.extra_field),
-    }
+    has_account = bool(args.username or args.email)
+    if args.password and not has_account:
+        parser.error("--password requires --username or --email")
+
+    note = build_note(args.note, args.extra_field)
+    if has_account or args.password or args.totp_uri or any(args.url):
+        item_type = "login"
+        template = {
+            "title": args.title,
+            "username": args.username or None,
+            "email": args.email or None,
+            "password": (get_password(args.password) if has_account else None) or None,
+            "totp_uri": args.totp_uri or None,
+            "urls": args.url,
+            "note": note,
+        }
+    else:
+        item_type = "note"
+        template = {"title": args.title, "note": note}
 
     if args.dry_run:
+        print(f"II: Item type: {item_type}", file=sys.stderr)
         print(json.dumps(mask(template), indent=2))
         return 0
 
-    cmd = ["item", "create", "login"]
+    cmd = ["item", "create", item_type]
     if args.vault_name:
         cmd += ["--vault-name", args.vault_name]
     cmd += ["--from-template", "-"]
@@ -226,7 +249,7 @@ def main():
         print(f"EE: Unexpected pass-cli item create output: {result.stdout!r}", file=sys.stderr)
         return 1
 
-    return verify(template, item_id, args.vault_name)
+    return verify(template, item_id, args.vault_name, item_type)
 
 
 if __name__ == "__main__":
