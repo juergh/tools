@@ -3,3 +3,6 @@
 *.deb
 __pycache__
 config/*-esm-ppa.list
+.venv
+.pytest_cache
+*.egg-info
